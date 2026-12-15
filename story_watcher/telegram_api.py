@@ -1,15 +1,37 @@
 import asyncio
+from dataclasses import dataclass
+from datetime import datetime
 from getpass import getpass
 
 import qrcode
-from telethon.errors import SessionPasswordNeededError
-
 from telethon import TelegramClient, functions, types
+from telethon.errors import (
+    PasswordHashInvalidError,
+    SessionPasswordNeededError,
+)
 
 from story_watcher.config import Settings
 
 
+@dataclass(frozen=True, slots=True)
+class StorySnapshot:
+    story_id: int
+    date: datetime | None
+    views_count: int
+    viewers_available: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ViewerSnapshot:
+    viewer_id: int
+    display_name: str
+    username: str | None
+    viewed_at: datetime | None
+
+
 async def authorize_with_qr(client: TelegramClient) -> None:
+    """Авторизовать личный аккаунт через локальный QR-код."""
+
     await client.connect()
 
     if await client.is_user_authorized():
@@ -31,15 +53,24 @@ async def authorize_with_qr(client: TelegramClient) -> None:
         await qr_login.wait()
     except SessionPasswordNeededError:
         password = getpass("Введите локально пароль 2FA: ")
-        await client.sign_in(password=password)
+
+        try:
+            await client.sign_in(password=password)
+        except PasswordHashInvalidError as error:
+            raise RuntimeError(
+                "Telegram отклонил пароль двухэтапной защиты."
+            ) from error
+
     except asyncio.TimeoutError as error:
         raise RuntimeError(
             "QR-код истёк. Запустите программу ещё раз."
         ) from error
 
 
-async def show_pinned_stories(settings: Settings) -> None:
-    """Выводит безопасную сводку сохранённых историй пользователя."""
+async def create_authorized_client(
+    settings: Settings,
+) -> TelegramClient:
+    """Создать авторизованный клиент личного аккаунта."""
 
     settings.session_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -49,64 +80,182 @@ async def show_pinned_stories(settings: Settings) -> None:
         settings.api_hash,
     )
 
-    await authorize_with_qr(client)
     try:
+        await authorize_with_qr(client)
+
         user = await client.get_me()
 
         if user is None or getattr(user, "bot", False):
             raise RuntimeError(
-                "Нужно войти через личный аккаунт Telegram, а не через бота."
+                "Нужно войти через личный аккаунт, а не через бота."
             )
 
+        return client
+
+    except Exception:
+        await client.disconnect()
+        raise
+
+
+async def get_pinned_stories(
+    client: TelegramClient,
+) -> list[StorySnapshot]:
+    """Получить сохранённые в профиле истории."""
+
+    stories: list[StorySnapshot] = []
+    known_story_ids: set[int] = set()
+
+    offset_id = 0
+    page_limit = 100
+
+    while True:
         result = await client(
             functions.stories.GetPinnedStoriesRequest(
                 peer=types.InputPeerSelf(),
-                offset_id=0,
-                limit=100,
+                offset_id=offset_id,
+                limit=page_limit,
             )
         )
 
-        stories = result.stories
-        print(f"Сохранённых историй в профиле: {len(stories)}")
+        page = result.stories
 
-        for story in stories:
-            story_id = getattr(story, "id", "?")
-            date = getattr(story, "date", None)
-            views = getattr(story, "views", None)
+        if not page:
+            break
 
-            date_text = (
-                date.astimezone().strftime("%d.%m.%Y %H:%M")
-                if date is not None
-                else "неизвестно"
+        page_story_ids: list[int] = []
+        added_on_page = 0
+
+        for item in page:
+            story_id = getattr(item, "id", None)
+
+            if not isinstance(story_id, int):
+                continue
+
+            page_story_ids.append(story_id)
+
+            if story_id in known_story_ids:
+                continue
+
+            known_story_ids.add(story_id)
+            added_on_page += 1
+
+            views = getattr(item, "views", None)
+
+            stories.append(
+                StorySnapshot(
+                    story_id=story_id,
+                    date=getattr(item, "date", None),
+                    views_count=int(
+                        getattr(views, "views_count", 0) or 0
+                    ),
+                    viewers_available=bool(
+                        getattr(views, "has_viewers", False)
+                    ),
+                )
             )
-            views_count = getattr(views, "views_count", 0)
-            has_viewers = bool(getattr(views, "has_viewers", False))
 
-            print(
-                f"История {story_id}: "
-                f"дата={date_text}, "
-                f"просмотров={views_count}, "
-                f"список зрителей={'доступен' if has_viewers else 'не подтверждён'}"
-            )
-        if not stories:
-            return
+        if (
+            len(page) < page_limit
+            or not page_story_ids
+            or added_on_page == 0
+        ):
+            break
 
-        latest_story = max(stories, key=lambda item: item.id)
+        next_offset_id = page_story_ids[-1]
 
-        viewers_result = await client(
+        if next_offset_id == offset_id:
+            break
+
+        offset_id = next_offset_id
+
+    return stories
+
+
+def get_display_name(user: object | None) -> tuple[str, str | None]:
+    """Получить безопасное отображаемое имя пользователя."""
+
+    if user is None:
+        return "Неизвестный пользователь", None
+
+    first_name = getattr(user, "first_name", None)
+    last_name = getattr(user, "last_name", None)
+    username = getattr(user, "username", None) or None
+
+    name_parts = [
+        part
+        for part in (first_name, last_name)
+        if isinstance(part, str) and part
+    ]
+
+    display_name = " ".join(name_parts)
+
+    if not display_name and username:
+        display_name = f"@{username}"
+
+    if not display_name:
+        display_name = "Неизвестный пользователь"
+
+    return display_name, username
+
+
+async def get_story_viewers(
+    client: TelegramClient,
+    story_id: int,
+) -> list[ViewerSnapshot]:
+    """Получить доступных Telegram зрителей одной истории."""
+
+    viewers: list[ViewerSnapshot] = []
+    known_viewer_ids: set[int] = set()
+
+    offset = ""
+    page_limit = 100
+
+    while True:
+        result = await client(
             functions.stories.GetStoryViewsListRequest(
                 peer=types.InputPeerSelf(),
-                id=latest_story.id,
-                offset="",
-                limit=10,
+                id=story_id,
+                offset=offset,
+                limit=page_limit,
             )
         )
 
-        print(
-            f"\nПроверка истории {latest_story.id}: "
-            f"получено {len(viewers_result.views)} записей, "
-            f"всего доступно {viewers_result.count}"
-        )
+        users_by_id = {
+            user.id: user
+            for user in result.users
+            if isinstance(getattr(user, "id", None), int)
+        }
 
-    finally:
-        await client.disconnect()
+        for view in result.views:
+            viewer_id = getattr(view, "user_id", None)
+
+            # Публичные пересылки и репосты не являются обычными зрителями.
+            if not isinstance(viewer_id, int):
+                continue
+
+            if viewer_id in known_viewer_ids:
+                continue
+
+            known_viewer_ids.add(viewer_id)
+
+            display_name, username = get_display_name(
+                users_by_id.get(viewer_id)
+            )
+
+            viewers.append(
+                ViewerSnapshot(
+                    viewer_id=viewer_id,
+                    display_name=display_name,
+                    username=username,
+                    viewed_at=getattr(view, "date", None),
+                )
+            )
+
+        next_offset = getattr(result, "next_offset", None)
+
+        if not next_offset or next_offset == offset:
+            break
+
+        offset = next_offset
+
+    return viewers
