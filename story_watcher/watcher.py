@@ -1,6 +1,6 @@
 from telethon.errors import RPCError
 
-from story_watcher.config import Settings
+from story_watcher.config import ConfigError, Settings
 from story_watcher.database import StoryDatabase
 from story_watcher.telegram_api import (
     StorySnapshot,
@@ -19,13 +19,21 @@ async def check_stories_once(
     client = await create_authorized_client(settings)
 
     try:
-        stories = await get_pinned_stories(client)
+        account = await client.get_me()
+
+        if account is None:
+            raise ConfigError("Не удалось определить аккаунт Telegram.")
+
+        if settings.bot_chat_id is not None and account.id != settings.bot_chat_id:
+            raise ConfigError(
+                "TELEGRAM_BOT_CHAT_ID должен совпадать с ID твоего аккаунта."
+            )
+
+        stories = await get_pinned_stories(client, account.username)
 
         print(f"Найдено сохранённых историй: {len(stories)}")
 
-        new_viewers: list[
-            tuple[StorySnapshot, ViewerSnapshot]
-        ] = []
+        new_viewers: list[tuple[StorySnapshot, ViewerSnapshot]] = []
 
         failed_stories = 0
         saved_viewers = 0
@@ -50,6 +58,8 @@ async def check_stories_once(
                         story_date=story.date,
                         views_count=story.views_count,
                         viewers_available=False,
+                        story_caption=story.caption,
+                        story_url=story.url,
                     )
                     continue
 
@@ -65,6 +75,8 @@ async def check_stories_once(
                         story_date=story.date,
                         views_count=story.views_count,
                         viewers_available=True,
+                        story_caption=story.caption,
+                        story_url=story.url,
                     )
                     continue
 
@@ -94,6 +106,8 @@ async def check_stories_once(
                     story_date=story.date,
                     views_count=story.views_count,
                     viewers_available=True,
+                    story_caption=story.caption,
+                    story_url=story.url,
                 )
 
                 for viewer in viewers:
@@ -128,7 +142,7 @@ async def check_stories_once(
                     "Следующий запуск безопасно продолжит сбор."
                 )
         else:
-            print(f"Новых уникальных зрителей: {len(new_viewers)}")
+            print(f"Впервые записано пар «история + зритель»: {len(new_viewers)}")
 
             for story, viewer in new_viewers:
                 account = (

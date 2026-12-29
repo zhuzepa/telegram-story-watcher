@@ -19,6 +19,8 @@ class StorySnapshot:
     date: datetime | None
     views_count: int
     viewers_available: bool
+    caption: str | None = None
+    url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,7 @@ async def create_authorized_client(
 
 async def get_pinned_stories(
     client: TelegramClient,
+    owner_username: str | None = None,
 ) -> list[StorySnapshot]:
     """Получить сохранённые в профиле истории."""
 
@@ -140,17 +143,22 @@ async def get_pinned_stories(
             added_on_page += 1
 
             views = getattr(item, "views", None)
+            story_url = None
+            if (
+                owner_username
+                and getattr(item, "public", False)
+                and not getattr(item, "noforwards", False)
+            ):
+                story_url = f"https://t.me/{owner_username}/s/{story_id}"
 
             stories.append(
                 StorySnapshot(
                     story_id=story_id,
                     date=getattr(item, "date", None),
-                    views_count=int(
-                        getattr(views, "views_count", 0) or 0
-                    ),
-                    viewers_available=bool(
-                        getattr(views, "has_viewers", False)
-                    ),
+                    views_count=int(getattr(views, "views_count", 0) or 0),
+                    viewers_available=bool(getattr(views, "has_viewers", False)),
+                    caption=getattr(item, "caption", None),
+                    url=story_url,
                 )
             )
 

@@ -57,6 +57,48 @@ class StoryDatabase:
                         REFERENCES stories(story_id)
                         ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_notifications (
+                    story_id INTEGER NOT NULL,
+                    viewer_id INTEGER NOT NULL,
+                    PRIMARY KEY (story_id, viewer_id),
+                    FOREIGN KEY (story_id, viewer_id)
+                        REFERENCES story_viewers (story_id, viewer_id)
+                        ON DELETE CASCADE
+                );
+
+                """
+            )
+            self.connection.execute("BEGIN IMMEDIATE")
+            columns = {
+                row["name"]
+                for row in self.connection.execute("PRAGMA table_info(stories)")
+            }
+            if "story_caption" not in columns:
+                self.connection.execute(
+                    "ALTER TABLE stories ADD COLUMN story_caption TEXT"
+                )
+            if "story_url" not in columns:
+                self.connection.execute(
+                    "ALTER TABLE stories ADD COLUMN story_url TEXT"
+                )
+
+            self.connection.execute("DROP TRIGGER IF EXISTS queue_new_viewer")
+            self.connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS queue_recent_viewer
+                AFTER INSERT ON story_viewers
+                WHEN EXISTS (
+                    SELECT 1 FROM metadata
+                    WHERE key = 'baseline_complete' AND value = '1'
+                )
+                AND julianday(NEW.viewed_at) BETWEEN
+                    julianday(NEW.first_seen_at, '-1 day')
+                    AND julianday(NEW.first_seen_at)
+                BEGIN
+                    INSERT INTO pending_notifications (story_id, viewer_id)
+                    VALUES (NEW.story_id, NEW.viewer_id);
+                END
                 """
             )
 
@@ -84,6 +126,7 @@ class StoryDatabase:
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """
             )
+
     def get_story_views_count(self, story_id: int) -> int | None:
         """Получить сохранённое количество просмотров истории."""
 
@@ -107,6 +150,8 @@ class StoryDatabase:
         story_date: datetime | None,
         views_count: int,
         viewers_available: bool,
+        story_caption: str | None = None,
+        story_url: str | None = None,
     ) -> None:
         """Добавить историю или обновить её состояние."""
 
@@ -116,19 +161,17 @@ class StoryDatabase:
             self.connection.execute(
                 """
                 INSERT INTO stories (
-                    story_id,
-                    story_date,
-                    views_count,
-                    viewers_available,
-                    first_seen_at,
-                    last_checked_at
+                    story_id, story_date, views_count, viewers_available,
+                    first_seen_at, last_checked_at, story_caption, story_url
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(story_id) DO UPDATE SET
                     story_date = excluded.story_date,
                     views_count = excluded.views_count,
                     viewers_available = excluded.viewers_available,
-                    last_checked_at = excluded.last_checked_at
+                    last_checked_at = excluded.last_checked_at,
+                    story_caption = excluded.story_caption,
+                    story_url = excluded.story_url
                 """,
                 (
                     story_id,
@@ -137,6 +180,8 @@ class StoryDatabase:
                     int(viewers_available),
                     now,
                     now,
+                    story_caption,
+                    story_url,
                 ),
             )
 
@@ -200,6 +245,30 @@ class StoryDatabase:
 
         return is_new
 
+    def get_pending_notifications(self) -> list[sqlite3.Row]:
+        return self.connection.execute(
+            """
+            SELECT q.story_id, q.viewer_id, v.display_name, v.username, v.viewed_at,
+                   s.story_date, s.story_caption, s.story_url
+            FROM pending_notifications AS q
+            JOIN story_viewers AS v USING (story_id, viewer_id)
+            JOIN stories AS s ON s.story_id = q.story_id
+            WHERE julianday(v.viewed_at) BETWEEN
+                julianday(v.first_seen_at, '-1 day') AND julianday(v.first_seen_at)
+            ORDER BY v.first_seen_at, q.story_id, q.viewer_id
+            LIMIT 10
+            """
+        ).fetchall()
+
+    def mark_notifications_sent(self, rows: list[sqlite3.Row]) -> None:
+        self.connection.executemany(
+            """
+            DELETE FROM pending_notifications
+            WHERE story_id = ? AND viewer_id = ?
+            """,
+            [(row["story_id"], row["viewer_id"]) for row in rows],
+        )
+
     def close(self) -> None:
         self.connection.close()
 
@@ -208,4 +277,3 @@ class StoryDatabase:
 
     def __exit__(self, *_: object) -> None:
         self.close()
-
