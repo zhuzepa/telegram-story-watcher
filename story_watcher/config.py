@@ -55,7 +55,7 @@ def load_settings(require_bot: bool = False) -> Settings:
                 "TELEGRAM_BOT_CHAT_ID должен быть целым числом"
             ) from error
 
-    raw_interval = os.getenv("POLL_INTERVAL_SECONDS", "420").strip()
+    raw_interval = os.getenv("POLL_INTERVAL_SECONDS", "3600").strip()
 
     try:
         poll_interval_seconds = int(raw_interval)
@@ -64,9 +64,9 @@ def load_settings(require_bot: bool = False) -> Settings:
             "POLL_INTERVAL_SECONDS должен быть целым числом"
         ) from error
 
-    if not 300 <= poll_interval_seconds <= 600:
+    if not 300 <= poll_interval_seconds <= 3600:
         raise ConfigError(
-            "Интервал опроса должен находиться между 300 и 600 секундами"
+            "Интервал опроса должен находиться между 300 и 3600 секундами"
         )
 
     return Settings(
@@ -74,11 +74,7 @@ def load_settings(require_bot: bool = False) -> Settings:
         api_hash=api_hash,
         bot_token=bot_token,
         bot_chat_id=bot_chat_id,
-        session_path=Path(
-            os.getenv("TELEGRAM_SESSION", "data/user")
-        ),
-        database_path=Path(
-            os.getenv("DATABASE_PATH", "data/story_watcher.sqlite3")
-        ),
+        session_path=Path(os.getenv("TELEGRAM_SESSION", "data/user")),
+        database_path=Path(os.getenv("DATABASE_PATH", "data/story_watcher.sqlite3")),
         poll_interval_seconds=poll_interval_seconds,
     )
